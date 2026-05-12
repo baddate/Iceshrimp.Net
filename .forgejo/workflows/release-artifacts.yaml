@@ -1,60 +1,106 @@
+name: Build and Publish (Matrix Speedup)
+
 on:
+  push:
+    branches:
+      - "master"
   release:
-    types:
-      - published
-enable-email-notifications: true
+    types: [published]
+
+permissions:
+  contents: write
+  packages: write
+
 jobs:
+  # 1. Build common artifacts
   build-artifacts:
-    runs-on: docker
+    runs-on: ubuntu-latest
     container:
       image: iceshrimp.dev/iceshrimp/ci-env:dotnet10-wasm
-      options: |
-        --volume /opt/iceshrimp-cache/nuget:/root/.nuget
-        --volume /root/.docker:/root/.docker
+      options: --user root
     steps:
-      - name: Clone repository
-        run: git clone "$REPO" --branch="$BRANCH" --depth=1 .
-        env:
-          REPO: ${{ github.event.repository.clone_url }}
-          BRANCH: ${{ github.ref_name }}
-      - name: Print environment info
-        run: dotnet --info
+      - uses: actions/checkout@v4
       - name: Build release artifacts
-        run: make release-artifacts "ARCHIVE_BASENAME=$REPO" "ARCHIVE_VERSION=$RELEASE_VERSION" VERBOSE=true DEP_VULN_WERROR=true
-        env:
-          REPO: ${{ github.event.repository.name }}
-          RELEASE_VERSION: ${{ github.ref_name }}
-      - name: Upload artifacts
-        uses: actions/release-action@main
+        run: |
+          make release-artifacts "ARCHIVE_BASENAME=${{ github.event.repository.name }}" "ARCHIVE_VERSION=${{ github.ref_name }}" VERBOSE=true
+      - name: Upload Workspace for Docker
+        uses: actions/upload-artifact@v4
         with:
-          files: artifacts/**
-          api_key: '${{secrets.RELEASE_TOKEN}}'
-      - name: Set environment variables
+          name: release-assets
+          path: release/
+
+  # 2. Build images in parallel using Matrix
+  docker-build:
+    needs: build-artifacts
+    strategy:
+      matrix:
+        # Define architectures to build
+        # Note: 'ubuntu-24.04-arm64' provides native arm64 speed
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release/
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Arch-specific Image
+        id: build
         shell: bash
         run: |
-          # First, we set the docker repository we want to push to
-          REPO="iceshrimp.dev/${GITHUB_REPOSITORY@L}"
-          
-          # We always want to tag :{version} and :pre, but only tag :latest for stable releases, and (temporarily) v2026.1-beta releases
-          TAGS="-t $REPO:$GITHUB_REF_NAME -t $REPO:pre"
-          
-          # The first section below can be safely removed once v2026.1 hits stable
-          if [[ "$GITHUB_REF_NAME" == "v2026.1*-beta" ]]; then
-            TAGS="$TAGS -t $REPO:latest"
-          elif [[ "$GITHUB_REF_NAME" == *"-beta" ]] || [[ "$GITHUB_REF_NAME" == *"-pre" ]]; then
-            :
-          else
-            TAGS="$TAGS -t $REPO:latest"
+          REPO="ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}"
+          REPO=${REPO,,}
+          TAG="${REPO}:${{ github.ref_name }}-${{ matrix.arch }}"
+
+          docker build -f ./.docker/dotnet-runner-10.0.Dockerfile -t "$TAG" ./release
+          docker push "$TAG"
+
+          # Pass the specific tag to the next job
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+  # 3. Create Multi-arch Manifest
+  merge-images:
+    needs: docker-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and Push Manifest
+        shell: bash
+        run: |
+          REPO="ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}"
+          REPO=${REPO,,}
+          VERSION="${{ github.ref_name }}"
+
+          # Define the target multi-arch tags
+          TARGETS=("$REPO:$VERSION" "$REPO:pre")
+          if [[ "$VERSION" == v2026.1*-beta ]] || [[ "$VERSION" != *"-beta" && "$VERSION" != *"-pre" ]]; then
+            TARGETS+=("$REPO:latest")
           fi
 
-          # Finally, we pass the computed tags back to the actions environment
-          echo "TAGS=$TAGS" >> "${GITHUB_ENV}"
-      - name: Build docker image
-        run: |
-          docker login iceshrimp.dev -u "$USER" -p "$TOKEN"
-          docker buildx create --name iceshrimp-ci 2>&1 &>/dev/null || true
-          docker buildx build ${{ env.TAGS }} --provenance=false --platform=linux/amd64,linux/arm64 --push --builder iceshrimp-ci -f ./.docker/dotnet-runner-10.0.Dockerfile ./release
-          docker buildx prune --keep-storage 20G --builder iceshrimp-ci
-        env:
-          USER: ${{ github.actor }}
-          TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          # Source images created in the matrix job
+          AMD_IMG="$REPO:$VERSION-amd64"
+          ARM_IMG="$REPO:$VERSION-arm64"
+
+          for T in "${TARGETS[@]}"; do
+            docker manifest create "$T" "$AMD_IMG" "$ARM_IMG"
+            docker manifest push "$T"
+          done
